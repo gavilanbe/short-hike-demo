@@ -1,0 +1,1517 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<title>Isla</title>
+<style>
+  html, body { margin: 0; padding: 0; overflow: hidden; background: #000; height: 100%; }
+  body { font-family: ui-monospace, Menlo, monospace; }
+  canvas {
+    display: block;
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+    cursor: grab;
+  }
+  canvas:active { cursor: grabbing; }
+  #hud {
+    position: fixed; top: 14px; left: 14px;
+    color: #fff8e7;
+    text-shadow: 2px 2px 0 #2a1810, -1px -1px 0 #2a1810, 1px -1px 0 #2a1810, -1px 1px 0 #2a1810;
+    font-size: 13px; line-height: 1.6;
+    pointer-events: none;
+    letter-spacing: 0.5px;
+  }
+  #hud b { color: #ffd9a8; }
+  #topbar {
+    position: fixed; top: 14px; right: 16px;
+    display: flex; flex-direction: column; align-items: flex-end; gap: 10px;
+    pointer-events: none;
+    font-family: ui-monospace, Menlo, monospace;
+  }
+  #lives { display: flex; gap: 6px; align-self: flex-start; position: fixed; top: 14px; left: 50%; transform: translateX(-50%); }
+  .leaf {
+    width: 26px; height: 30px;
+    background: #6ec24a;
+    border: 2px solid #2a4a18;
+    border-radius: 50% 10% 50% 10%;
+    transform: rotate(-12deg);
+    box-shadow: inset -3px -3px 0 rgba(0,0,0,0.15);
+  }
+  .leaf.empty { background: #2a3a20; opacity: 0.6; }
+  #drops {
+    display: flex; align-items: center; gap: 10px;
+    color: #fff8e7;
+    font-size: 28px; font-weight: bold;
+    text-shadow: 2px 2px 0 #4a2a10, -1px -1px 0 #4a2a10, 1px -1px 0 #4a2a10, -1px 1px 0 #4a2a10;
+  }
+  .drop-icon {
+    width: 28px; height: 36px;
+    background: radial-gradient(circle at 35% 30%, #fff4a8, #f4c83c 60%, #c8941a);
+    border: 2px solid #4a2a10;
+    border-radius: 50% 50% 50% 50% / 60% 60% 40% 40%;
+    transform: rotate(0deg);
+    box-shadow: inset -2px -3px 0 rgba(0,0,0,0.2);
+  }
+  #drop-count::before { content: "× "; opacity: 0.8; font-size: 22px; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <b>WASD</b> · moverte<br>
+  <b>Espacio</b> · saltar · otra vez en el aire = doble salto<br>
+  <b>X</b> · ataque giratorio (atrae gotas cercanas)<br>
+  <b>Setas rojas</b> · te lanzan alto y refrescan el doble salto<br>
+  <b>Ratón</b> · cámara · <b>Rueda</b> · zoom
+</div>
+<div id="topbar">
+  <div id="lives">
+    <span class="leaf"></span><span class="leaf"></span><span class="leaf"></span>
+  </div>
+  <div id="drops">
+    <span class="drop-icon"></span>
+    <span id="drop-count">0</span>
+  </div>
+</div>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js"
+  }
+}
+</script>
+<script type="module">
+import * as THREE from 'three';
+
+// ─── Render setup with pixelation ──────────────────────────────────────────
+const PIXEL_SCALE = 4;
+const rtSize = () => [
+  Math.floor(window.innerWidth / PIXEL_SCALE),
+  Math.floor(window.innerHeight / PIXEL_SCALE),
+];
+
+const renderer = new THREE.WebGLRenderer({ antialias: false });
+renderer.setPixelRatio(1);
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+
+const [rtW, rtH] = rtSize();
+const renderTarget = new THREE.WebGLRenderTarget(rtW, rtH, {
+  minFilter: THREE.NearestFilter,
+  magFilter: THREE.NearestFilter,
+  format: THREE.RGBAFormat,
+  depthBuffer: true,
+});
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.1, 600);
+
+const screenScene = new THREE.Scene();
+const screenCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+screenScene.add(new THREE.Mesh(
+  new THREE.PlaneGeometry(2, 2),
+  new THREE.MeshBasicMaterial({ map: renderTarget.texture })
+));
+
+// ─── Sky gradient ──────────────────────────────────────────────────────────
+const sky = new THREE.Mesh(
+  new THREE.SphereGeometry(400, 24, 16),
+  new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    uniforms: {
+      top:    { value: new THREE.Color(0x7fb8e0) },
+      mid:    { value: new THREE.Color(0xffd9a8) },
+      bottom: { value: new THREE.Color(0xffb27a) },
+    },
+    vertexShader: `varying vec3 vP; void main(){ vP=position; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
+    fragmentShader: `
+      uniform vec3 top, mid, bottom;
+      varying vec3 vP;
+      void main() {
+        float h = normalize(vP).y;
+        vec3 col = mix(bottom, mid, smoothstep(-0.2, 0.15, h));
+        col = mix(col, top, smoothstep(0.1, 0.7, h));
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `,
+  })
+);
+scene.add(sky);
+
+scene.fog = new THREE.Fog(0xffd9a8, 80, 260);
+
+// ─── Lights (warm sunset key + cool sky fill) ─────────────────────────────
+const sun = new THREE.DirectionalLight(0xfff0c8, 1.4);
+sun.position.set(60, 80, 40);
+scene.add(sun);
+scene.add(new THREE.HemisphereLight(0xffe4b8, 0x4a6b3a, 0.55));
+scene.add(new THREE.AmbientLight(0xa8c8e8, 0.25));
+
+// ─── Procedural noise ──────────────────────────────────────────────────────
+function hash(x, y) {
+  const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
+  return s - Math.floor(s);
+}
+function vnoise(x, y) {
+  const ix = Math.floor(x), iy = Math.floor(y);
+  const fx = x - ix, fy = y - iy;
+  const a = hash(ix, iy), b = hash(ix+1, iy), c = hash(ix, iy+1), d = hash(ix+1, iy+1);
+  const ux = fx*fx*(3-2*fx), uy = fy*fy*(3-2*fy);
+  return a*(1-ux)*(1-uy) + b*ux*(1-uy) + c*(1-ux)*uy + d*ux*uy;
+}
+function fbm(x, y) {
+  let v = 0, amp = 1, freq = 1, norm = 0;
+  for (let i = 0; i < 5; i++) {
+    v += vnoise(x*freq, y*freq) * amp;
+    norm += amp;
+    amp *= 0.5;
+    freq *= 2;
+  }
+  return v / norm;
+}
+
+// ─── Terrain (island) ──────────────────────────────────────────────────────
+const TERRAIN_SIZE = 180;
+const TERRAIN_SEG = 110;
+
+function heightAt(x, z) {
+  const d = Math.sqrt(x*x + z*z) / (TERRAIN_SIZE/2);
+  const island = Math.max(0, 1 - Math.pow(d, 2.3));
+  const n = fbm(x*0.035 + 50, z*0.035 + 50);
+  let h = (n - 0.32) * 26 * island;
+  h += Math.exp(-d*d*3.5) * 7;
+  // little secondary bumps
+  h += (fbm(x*0.15, z*0.15) - 0.5) * 1.5 * island;
+  return h;
+}
+
+const terrainGeo = new THREE.PlaneGeometry(TERRAIN_SIZE, TERRAIN_SIZE, TERRAIN_SEG, TERRAIN_SEG);
+terrainGeo.rotateX(-Math.PI/2);
+
+const palette = {
+  sand:      new THREE.Color(0xeed7a3),
+  sandWet:   new THREE.Color(0xd4b97e),
+  grassLow:  new THREE.Color(0x8fbf5a),
+  grassMid:  new THREE.Color(0x6ea848),
+  grassHigh: new THREE.Color(0x528a3a),
+  rock:      new THREE.Color(0x9a8a73),
+  rockHigh:  new THREE.Color(0xb2a48d),
+  snow:      new THREE.Color(0xf5f0e0),
+};
+
+const posAttr = terrainGeo.attributes.position;
+const colors = new Float32Array(posAttr.count * 3);
+const tmpC = new THREE.Color();
+
+for (let i = 0; i < posAttr.count; i++) {
+  const x = posAttr.getX(i);
+  const z = posAttr.getZ(i);
+  const h = heightAt(x, z);
+  posAttr.setY(i, h);
+
+  let c;
+  if (h < -0.5)      c = palette.sandWet;
+  else if (h < 0.8)  c = palette.sand;
+  else if (h < 4)    c = palette.grassLow;
+  else if (h < 9)    c = palette.grassMid;
+  else if (h < 13)   c = palette.grassHigh;
+  else if (h < 17)   c = palette.rock;
+  else if (h < 20)   c = palette.rockHigh;
+  else               c = palette.snow;
+
+  // per-vertex jitter → painterly look
+  const j = (hash(Math.floor(x*5.3), Math.floor(z*5.3)) - 0.5) * 0.12;
+  tmpC.copy(c).offsetHSL(0, j*0.3, j*0.5);
+  colors[i*3]   = tmpC.r;
+  colors[i*3+1] = tmpC.g;
+  colors[i*3+2] = tmpC.b;
+}
+terrainGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+terrainGeo.computeVertexNormals();
+
+const terrain = new THREE.Mesh(
+  terrainGeo,
+  new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true })
+);
+scene.add(terrain);
+
+// ─── Water ──────────────────────────────────────────────────────────────────
+const WATER_SIZE = 500;
+const waterGeo = new THREE.PlaneGeometry(WATER_SIZE, WATER_SIZE, 50, 50);
+waterGeo.rotateX(-Math.PI/2);
+const waterMat = new THREE.MeshLambertMaterial({
+  color: 0x6cb8d6,
+  transparent: true,
+  opacity: 0.85,
+  flatShading: true,
+});
+const water = new THREE.Mesh(waterGeo, waterMat);
+water.position.y = -0.3;
+scene.add(water);
+
+const waterPos = waterGeo.attributes.position;
+const waterOrigY = new Float32Array(waterPos.count);
+for (let i = 0; i < waterPos.count; i++) waterOrigY[i] = waterPos.getY(i);
+
+// ─── Trees ──────────────────────────────────────────────────────────────────
+function makeTree() {
+  const g = new THREE.Group();
+  const trunkH = 1.4 + Math.random() * 1.6;
+  const trunk = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.16, 0.26, trunkH, 6),
+    new THREE.MeshLambertMaterial({ color: 0x6e4a2c, flatShading: true })
+  );
+  trunk.position.y = trunkH/2;
+  g.add(trunk);
+
+  const hue = 0.27 + Math.random() * 0.06;
+  const sat = 0.45 + Math.random() * 0.15;
+  const lit = 0.32 + Math.random() * 0.12;
+  const leafColor = new THREE.Color().setHSL(hue, sat, lit);
+
+  const tiers = 2 + Math.floor(Math.random() * 2);
+  let y = trunkH;
+  for (let i = 0; i < tiers; i++) {
+    const r = (1.1 - i * 0.22) * (0.9 + Math.random() * 0.4);
+    const ch = r * 1.7;
+    const cone = new THREE.Mesh(
+      new THREE.ConeGeometry(r, ch, 6),
+      new THREE.MeshLambertMaterial({ color: leafColor, flatShading: true })
+    );
+    cone.position.y = y + ch * 0.4;
+    g.add(cone);
+    y += ch * 0.55;
+  }
+  return g;
+}
+
+function makeBush() {
+  const g = new THREE.Group();
+  const col = new THREE.Color().setHSL(0.28 + Math.random()*0.05, 0.45, 0.38);
+  const blobs = 2 + Math.floor(Math.random()*3);
+  for (let i = 0; i < blobs; i++) {
+    const r = 0.35 + Math.random()*0.3;
+    const b = new THREE.Mesh(
+      new THREE.IcosahedronGeometry(r, 0),
+      new THREE.MeshLambertMaterial({ color: col, flatShading: true })
+    );
+    b.position.set((Math.random()-0.5)*0.6, r*0.7, (Math.random()-0.5)*0.6);
+    g.add(b);
+  }
+  return g;
+}
+
+const decorGroup = new THREE.Group();
+scene.add(decorGroup);
+
+let placed = 0;
+for (let i = 0; i < 700 && placed < 220; i++) {
+  const x = (Math.random()-0.5) * TERRAIN_SIZE * 0.92;
+  const z = (Math.random()-0.5) * TERRAIN_SIZE * 0.92;
+  const h = heightAt(x, z);
+  if (h < 0.6 || h > 13) continue;
+  const isTree = Math.random() < 0.65;
+  const obj = isTree ? makeTree() : makeBush();
+  obj.position.set(x, h - 0.05, z);
+  obj.rotation.y = Math.random() * Math.PI * 2;
+  const s = 0.75 + Math.random() * 0.5;
+  obj.scale.setScalar(s);
+  decorGroup.add(obj);
+  placed++;
+}
+
+// Rocks scattered higher up
+for (let i = 0; i < 40; i++) {
+  const x = (Math.random()-0.5) * TERRAIN_SIZE * 0.9;
+  const z = (Math.random()-0.5) * TERRAIN_SIZE * 0.9;
+  const h = heightAt(x, z);
+  if (h < 0) continue;
+  const isHigh = h > 12;
+  const r = 0.4 + Math.random() * (isHigh ? 1.4 : 0.6);
+  const col = isHigh ? 0xa89a82 : 0x8a7a63;
+  const rock = new THREE.Mesh(
+    new THREE.DodecahedronGeometry(r, 0),
+    new THREE.MeshLambertMaterial({ color: col, flatShading: true })
+  );
+  rock.position.set(x, h + r*0.3, z);
+  rock.rotation.set(Math.random()*3, Math.random()*3, Math.random()*3);
+  rock.scale.set(1, 0.7 + Math.random()*0.4, 1);
+  decorGroup.add(rock);
+}
+
+// ─── Clouds (puffy low-poly) ───────────────────────────────────────────────
+const cloudGroup = new THREE.Group();
+scene.add(cloudGroup);
+const cloudMat = new THREE.MeshLambertMaterial({ color: 0xfffaf0, flatShading: true });
+for (let i = 0; i < 18; i++) {
+  const cloud = new THREE.Group();
+  const puffs = 3 + Math.floor(Math.random()*4);
+  for (let j = 0; j < puffs; j++) {
+    const r = 2 + Math.random()*2.5;
+    const p = new THREE.Mesh(new THREE.IcosahedronGeometry(r, 0), cloudMat);
+    p.position.set((Math.random()-0.5)*6, (Math.random()-0.5)*1.2, (Math.random()-0.5)*6);
+    cloud.add(p);
+  }
+  const angle = Math.random() * Math.PI * 2;
+  const dist = 50 + Math.random() * 120;
+  cloud.position.set(Math.cos(angle)*dist, 28 + Math.random()*18, Math.sin(angle)*dist);
+  cloud.userData.driftSpeed = 0.5 + Math.random()*0.8;
+  cloudGroup.add(cloud);
+}
+
+// ─── Player (brote/sprout) ─────────────────────────────────────────────────
+// Hierarchy:
+//   player (yaw + position)
+//     bodyRoot (pitch + bank en curvas)
+//       bodySquash (scale para squash & stretch)
+//         torso, espirales, hojas, brazos+manos, piernas+pies
+//         headRoot (rotación independiente)
+//           head, ojos (blanco+iris+pupila), cejas, boca, mejillas, antenas
+
+function makeSpiralTexture() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 128;
+  const ctx = c.getContext('2d');
+  ctx.strokeStyle = '#3f7a25';
+  ctx.lineWidth = 11;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  for (let i = 0; i <= 260; i++) {
+    const t = i / 260;
+    const a = t * Math.PI * 4.5;
+    const r = 5 + t * 50;
+    const x = 64 + Math.cos(a) * r;
+    const y = 64 + Math.sin(a) * r;
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+const spiralTex = makeSpiralTexture();
+const spiralMat = new THREE.MeshBasicMaterial({ map: spiralTex, transparent: true, alphaTest: 0.05, depthWrite: false });
+
+const player = new THREE.Group();
+const bodyRoot = new THREE.Group();
+player.add(bodyRoot);
+const bodySquash = new THREE.Group();
+bodyRoot.add(bodySquash);
+
+const bodyBrownMat   = new THREE.MeshLambertMaterial({ color: 0x8e4f24, flatShading: true });
+const leafGreenMat   = new THREE.MeshLambertMaterial({ color: 0x4a8a32, flatShading: true });
+const leafGreenLight = new THREE.MeshLambertMaterial({ color: 0x62a83e, flatShading: true });
+const stemGreenMat   = new THREE.MeshLambertMaterial({ color: 0x6ab245, flatShading: true });
+const headGoldMat    = new THREE.MeshLambertMaterial({ color: 0xe2b452, flatShading: true });
+const handBeigeMat   = new THREE.MeshLambertMaterial({ color: 0xefd9a8, flatShading: true });
+const footBrownMat   = new THREE.MeshLambertMaterial({ color: 0xa66536, flatShading: true });
+
+// Torso cónico marrón
+const torso = new THREE.Mesh(new THREE.ConeGeometry(0.42, 0.85, 8), bodyBrownMat);
+torso.position.y = 0.45;
+bodySquash.add(torso);
+
+// Espiral en el torso
+const torsoSpiral = new THREE.Mesh(new THREE.PlaneGeometry(0.32, 0.32), spiralMat);
+torsoSpiral.position.set(0, 0.4, 0.32);
+bodySquash.add(torsoSpiral);
+
+// Collar de hojas (cuello)
+const upperLeafGeo = new THREE.ConeGeometry(0.1, 0.28, 4);
+for (let i = 0; i < 9; i++) {
+  const a = (i / 9) * Math.PI * 2;
+  const leaf = new THREE.Mesh(upperLeafGeo, i % 2 ? leafGreenMat : leafGreenLight);
+  leaf.position.set(Math.cos(a) * 0.32, 0.88, Math.sin(a) * 0.32);
+  const dir = new THREE.Vector3(Math.cos(a), 0.18, Math.sin(a)).normalize();
+  leaf.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
+  bodySquash.add(leaf);
+}
+
+// Falda de hojas (cintura)
+const lowerLeafGeo = new THREE.ConeGeometry(0.14, 0.34, 4);
+for (let i = 0; i < 9; i++) {
+  const a = (i / 9) * Math.PI * 2 + 0.15;
+  const leaf = new THREE.Mesh(lowerLeafGeo, i % 2 ? leafGreenMat : leafGreenLight);
+  leaf.position.set(Math.cos(a) * 0.4, 0.1, Math.sin(a) * 0.4);
+  const dir = new THREE.Vector3(Math.cos(a), -0.4, Math.sin(a)).normalize();
+  leaf.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
+  bodySquash.add(leaf);
+}
+
+// Brazos con pivote en el hombro (para balancear al andar)
+function makeSproutHand() {
+  const g = new THREE.Group();
+  const palm = new THREE.Mesh(new THREE.IcosahedronGeometry(0.14, 0), handBeigeMat);
+  palm.scale.set(1.15, 0.95, 0.9);
+  g.add(palm);
+  const fingers = new THREE.Mesh(new THREE.IcosahedronGeometry(0.07, 0), handBeigeMat);
+  fingers.position.set(0, 0.05, 0.11);
+  g.add(fingers);
+  const sp = new THREE.Mesh(new THREE.PlaneGeometry(0.14, 0.14), spiralMat);
+  sp.position.set(0, 0, -0.11);
+  sp.rotation.y = Math.PI;
+  g.add(sp);
+  return g;
+}
+const armGeo = new THREE.CylinderGeometry(0.045, 0.045, 0.35, 5);
+const armPivotL = new THREE.Group();
+armPivotL.position.set(-0.32, 0.72, 0);
+bodySquash.add(armPivotL);
+const armL = new THREE.Mesh(armGeo, stemGreenMat);
+armL.position.y = -0.18;
+armPivotL.add(armL);
+const handL = makeSproutHand();
+handL.position.y = -0.4;
+armPivotL.add(handL);
+
+const armPivotR = new THREE.Group();
+armPivotR.position.set(0.32, 0.72, 0);
+bodySquash.add(armPivotR);
+const armR = new THREE.Mesh(armGeo, stemGreenMat);
+armR.position.y = -0.18;
+armPivotR.add(armR);
+const handR = makeSproutHand();
+handR.position.y = -0.4;
+armPivotR.add(handR);
+
+// Piernas con pivote en la cadera (para caminar)
+function makeSproutFoot() {
+  const g = new THREE.Group();
+  const main = new THREE.Mesh(new THREE.IcosahedronGeometry(0.15, 0), footBrownMat);
+  main.scale.set(1.35, 0.85, 1.65);
+  g.add(main);
+  const tip = new THREE.Mesh(new THREE.IcosahedronGeometry(0.08, 0), footBrownMat);
+  tip.position.set(0, -0.04, 0.2);
+  tip.scale.set(1, 0.8, 1.2);
+  g.add(tip);
+  return g;
+}
+const legGeo = new THREE.CylinderGeometry(0.045, 0.045, 0.28, 5);
+const legPivotL = new THREE.Group();
+legPivotL.position.set(-0.16, 0.08, 0);
+bodySquash.add(legPivotL);
+const legL = new THREE.Mesh(legGeo, stemGreenMat);
+legL.position.y = -0.14;
+legPivotL.add(legL);
+const footL = makeSproutFoot();
+footL.position.set(0, -0.32, 0.03);
+legPivotL.add(footL);
+
+const legPivotR = new THREE.Group();
+legPivotR.position.set(0.16, 0.08, 0);
+bodySquash.add(legPivotR);
+const legR = new THREE.Mesh(legGeo, stemGreenMat);
+legR.position.y = -0.14;
+legPivotR.add(legR);
+const footR = makeSproutFoot();
+footR.position.set(0, -0.32, 0.03);
+legPivotR.add(footR);
+
+// ─ Cabeza ─
+const headRoot = new THREE.Group();
+headRoot.position.set(0, 1.05, 0);
+bodySquash.add(headRoot);
+
+const head = new THREE.Mesh(new THREE.SphereGeometry(0.44, 14, 12), headGoldMat);
+headRoot.add(head);
+
+// Ojos
+const eyeWhiteGeo = new THREE.SphereGeometry(0.13, 10, 8);
+const eyeWhiteMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+const eyeWhiteL = new THREE.Mesh(eyeWhiteGeo, eyeWhiteMat);
+eyeWhiteL.position.set(-0.16, 0.04, 0.36);
+eyeWhiteL.scale.set(1, 1.18, 0.55);
+headRoot.add(eyeWhiteL);
+const eyeWhiteR = eyeWhiteL.clone();
+eyeWhiteR.position.x = 0.16;
+headRoot.add(eyeWhiteR);
+
+const irisGeo = new THREE.SphereGeometry(0.085, 8, 6);
+const irisMat = new THREE.MeshBasicMaterial({ color: 0x3aa14a });
+const irisL = new THREE.Mesh(irisGeo, irisMat);
+irisL.position.set(-0.16, 0.04, 0.42);
+irisL.scale.set(1, 1, 0.5);
+headRoot.add(irisL);
+const irisR = irisL.clone();
+irisR.position.x = 0.16;
+headRoot.add(irisR);
+
+const pupilGeo = new THREE.SphereGeometry(0.045, 6, 5);
+const pupilMat = new THREE.MeshBasicMaterial({ color: 0x1a1410 });
+const pupilL = new THREE.Mesh(pupilGeo, pupilMat);
+pupilL.position.set(-0.155, 0.06, 0.46);
+headRoot.add(pupilL);
+const pupilR = pupilL.clone();
+pupilR.position.x = 0.165;
+headRoot.add(pupilR);
+// Guardo base position para offset de mirada
+const pupilLBase = pupilL.position.clone();
+const pupilRBase = pupilR.position.clone();
+const irisLBase = irisL.position.clone();
+const irisRBase = irisR.position.clone();
+
+// Cejas (guardo estado base para animar)
+const browMat = new THREE.MeshLambertMaterial({ color: 0x3a2008, flatShading: true });
+const browGeo = new THREE.BoxGeometry(0.16, 0.05, 0.05);
+const browL = new THREE.Mesh(browGeo, browMat);
+browL.position.set(-0.17, 0.22, 0.38);
+browL.rotation.z = 0.35;
+headRoot.add(browL);
+const browR = new THREE.Mesh(browGeo, browMat);
+browR.position.set(0.17, 0.22, 0.38);
+browR.rotation.z = -0.35;
+headRoot.add(browR);
+const browLBaseY = browL.position.y;
+const browRBaseY = browR.position.y;
+
+// Bocas — 3 variantes, una visible a la vez
+const mouthMat = new THREE.MeshBasicMaterial({ color: 0xa83e1c, side: THREE.DoubleSide });
+const smileShape = new THREE.Shape();
+smileShape.absarc(0, 0, 0.14, Math.PI, 2 * Math.PI, false);
+const mouthSmile = new THREE.Mesh(new THREE.ShapeGeometry(smileShape), mouthMat);
+mouthSmile.position.set(0, -0.12, 0.435);
+headRoot.add(mouthSmile);
+
+const openShape = new THREE.Shape();
+openShape.absarc(0, 0, 0.1, 0, 2 * Math.PI, false);
+const mouthOpen = new THREE.Mesh(new THREE.ShapeGeometry(openShape), mouthMat);
+mouthOpen.position.set(0, -0.1, 0.436);
+mouthOpen.visible = false;
+headRoot.add(mouthOpen);
+
+const grinShape = new THREE.Shape();
+grinShape.absarc(0, 0, 0.18, Math.PI + 0.15, 2 * Math.PI - 0.15, false);
+const mouthGrin = new THREE.Mesh(new THREE.ShapeGeometry(grinShape), mouthMat);
+mouthGrin.position.set(0, -0.09, 0.437);
+mouthGrin.scale.set(1, 0.85, 1);
+mouthGrin.visible = false;
+headRoot.add(mouthGrin);
+
+// Mejillas
+const cheekL = new THREE.Mesh(new THREE.PlaneGeometry(0.13, 0.13), spiralMat);
+cheekL.position.set(-0.3, -0.06, 0.25);
+cheekL.rotation.y = 0.75;
+headRoot.add(cheekL);
+const cheekR = new THREE.Mesh(new THREE.PlaneGeometry(0.13, 0.13), spiralMat);
+cheekR.position.set(0.3, -0.06, 0.25);
+cheekR.rotation.y = -0.75;
+headRoot.add(cheekR);
+
+// Antena rizada grande
+function makeCurlyAntenna() {
+  const pts = [];
+  for (let i = 0; i <= 5; i++) pts.push(new THREE.Vector3(0, i * 0.05, 0));
+  for (let i = 1; i <= 8; i++) {
+    const t = i / 8;
+    pts.push(new THREE.Vector3(-t * 0.15, 0.25 + t * 0.22, 0));
+  }
+  const cx = -0.32, cy = 0.7;
+  for (let i = 1; i <= 75; i++) {
+    const t = i / 75;
+    const angle = Math.PI * 0.55 + t * Math.PI * 3.7;
+    const radius = 0.24 * (1 - t * 0.65);
+    pts.push(new THREE.Vector3(cx + Math.cos(angle) * radius, cy + Math.sin(angle) * radius, 0));
+  }
+  const curve = new THREE.CatmullRomCurve3(pts);
+  return new THREE.Mesh(
+    new THREE.TubeGeometry(curve, 110, 0.05, 6, false),
+    leafGreenMat
+  );
+}
+const antenna1 = makeCurlyAntenna();
+antenna1.position.set(-0.05, 0.34, 0);
+antenna1.rotation.y = 0.15;
+headRoot.add(antenna1);
+
+// Antena pequeña con hojas
+function makeLeafAntenna() {
+  const g = new THREE.Group();
+  const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.04, 0.4, 5), stemGreenMat);
+  stem.position.y = 0.18;
+  stem.rotation.z = 0.2;
+  g.add(stem);
+  const tipPos = new THREE.Vector3(Math.sin(0.2) * 0.4, Math.cos(0.2) * 0.4, 0);
+  const tipGeo = new THREE.ConeGeometry(0.08, 0.22, 4);
+  for (let i = 0; i < 3; i++) {
+    const a = (i - 1) * 0.6;
+    const leaf = new THREE.Mesh(tipGeo, i === 1 ? leafGreenLight : leafGreenMat);
+    leaf.position.copy(tipPos);
+    leaf.position.x += Math.sin(a) * 0.06;
+    leaf.position.y += 0.08;
+    leaf.position.z += Math.cos(a) * 0.04 - 0.02;
+    leaf.rotation.z = a * 0.8 + 0.25;
+    leaf.rotation.x = -0.3;
+    g.add(leaf);
+  }
+  return g;
+}
+const antenna2 = makeLeafAntenna();
+antenna2.position.set(0.12, 0.36, 0);
+headRoot.add(antenna2);
+
+// Sombra
+const shadowCanvas = document.createElement('canvas');
+shadowCanvas.width = shadowCanvas.height = 64;
+const sctx = shadowCanvas.getContext('2d');
+const sgrad = sctx.createRadialGradient(32, 32, 0, 32, 32, 30);
+sgrad.addColorStop(0, 'rgba(0,0,0,0.55)');
+sgrad.addColorStop(0.5, 'rgba(0,0,0,0.3)');
+sgrad.addColorStop(1, 'rgba(0,0,0,0)');
+sctx.fillStyle = sgrad;
+sctx.fillRect(0, 0, 64, 64);
+const shadowTex = new THREE.CanvasTexture(shadowCanvas);
+const shadow = new THREE.Mesh(
+  new THREE.PlaneGeometry(1.8, 1.8),
+  new THREE.MeshBasicMaterial({ map: shadowTex, transparent: true, depthWrite: false })
+);
+shadow.rotation.x = -Math.PI / 2;
+scene.add(shadow);
+
+player.position.set(0, heightAt(0, 0) + 5, 0);
+scene.add(player);
+
+// Pool de partículas de polvo
+const dustMat = new THREE.MeshBasicMaterial({ color: 0xffeec8, transparent: true });
+const dustParticles = [];
+for (let i = 0; i < 32; i++) {
+  const p = new THREE.Mesh(new THREE.IcosahedronGeometry(0.09, 0), dustMat.clone());
+  p.visible = false;
+  p.userData = { vel: new THREE.Vector3(), life: 0, maxLife: 1 };
+  scene.add(p);
+  dustParticles.push(p);
+}
+function spawnDust(x, y, z, count, strength = 1) {
+  let n = 0;
+  for (const p of dustParticles) {
+    if (p.visible) continue;
+    p.position.set(x + (Math.random() - 0.5) * 0.3, y + 0.05, z + (Math.random() - 0.5) * 0.3);
+    const a = Math.random() * Math.PI * 2;
+    const sp = (1 + Math.random() * 2) * strength;
+    p.userData.vel.set(Math.cos(a) * sp, Math.random() * 1.8 * strength, Math.sin(a) * sp);
+    p.userData.maxLife = p.userData.life = 0.5 + Math.random() * 0.3;
+    p.material.opacity = 1;
+    p.scale.setScalar(0.5 + Math.random() * 0.5);
+    p.visible = true;
+    if (++n >= count) break;
+  }
+}
+function updateDust(dt) {
+  for (const p of dustParticles) {
+    if (!p.visible) continue;
+    p.position.addScaledVector(p.userData.vel, dt);
+    p.userData.vel.y -= 5 * dt;
+    p.userData.vel.x *= 0.92;
+    p.userData.vel.z *= 0.92;
+    p.userData.life -= dt;
+    p.material.opacity = Math.max(0, p.userData.life / p.userData.maxLife);
+    if (p.userData.life <= 0) p.visible = false;
+  }
+}
+
+// ─── Flores decorativas grandes ────────────────────────────────────────────
+function makeBigFlower(petalColor, centerColor) {
+  const g = new THREE.Group();
+  const stem = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.05, 0.08, 1.5, 5),
+    new THREE.MeshLambertMaterial({ color: 0x4a8a32, flatShading: true })
+  );
+  stem.position.y = 0.75;
+  g.add(stem);
+  const stemLeaf = new THREE.Mesh(
+    new THREE.OctahedronGeometry(0.2, 0),
+    new THREE.MeshLambertMaterial({ color: 0x62a83e, flatShading: true })
+  );
+  stemLeaf.position.set(0.14, 0.55, 0);
+  stemLeaf.scale.set(1.4, 0.5, 0.4);
+  stemLeaf.rotation.z = 0.4;
+  g.add(stemLeaf);
+  const head = new THREE.Group();
+  head.position.y = 1.55;
+  const center = new THREE.Mesh(
+    new THREE.SphereGeometry(0.18, 10, 8),
+    new THREE.MeshLambertMaterial({ color: centerColor, flatShading: true })
+  );
+  head.add(center);
+  const petalMat = new THREE.MeshLambertMaterial({ color: petalColor, flatShading: true });
+  const petalCount = 6;
+  for (let i = 0; i < petalCount; i++) {
+    const a = (i / petalCount) * Math.PI * 2;
+    const petal = new THREE.Mesh(new THREE.SphereGeometry(0.2, 8, 6), petalMat);
+    petal.scale.set(1.5, 0.35, 0.85);
+    petal.position.set(Math.cos(a) * 0.28, 0, Math.sin(a) * 0.28);
+    petal.rotation.y = -a;
+    head.add(petal);
+  }
+  g.add(head);
+  g.userData.head = head;
+  g.userData.swayPhase = Math.random() * Math.PI * 2;
+  return g;
+}
+const flowerPalettes = [
+  [0xe04f4f, 0xf4c83c], [0xa848d4, 0xf4a832],
+  [0x4a8ce4, 0xf4e848], [0xff8a3a, 0xc83c5a],
+  [0xf472b6, 0xfff4a8],
+];
+const flowers = [];
+for (let attempts = 0; attempts < 80 && flowers.length < 22; attempts++) {
+  const x = (Math.random() - 0.5) * TERRAIN_SIZE * 0.85;
+  const z = (Math.random() - 0.5) * TERRAIN_SIZE * 0.85;
+  const h = heightAt(x, z);
+  if (h < 0.6 || h > 9) continue;
+  const pal = flowerPalettes[Math.floor(Math.random() * flowerPalettes.length)];
+  const fl = makeBigFlower(pal[0], pal[1]);
+  fl.position.set(x, h, z);
+  fl.scale.setScalar(0.7 + Math.random() * 0.5);
+  fl.rotation.y = Math.random() * Math.PI * 2;
+  scene.add(fl);
+  flowers.push(fl);
+}
+
+// ─── Plataformas de piedra (ruinas) ────────────────────────────────────────
+const stoneMat = new THREE.MeshLambertMaterial({ color: 0xa39a87, flatShading: true });
+const mossMat = new THREE.MeshLambertMaterial({ color: 0x6ea848, flatShading: true });
+function makeStoneBlock(w, h, d) {
+  const g = new THREE.Group();
+  const block = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), stoneMat);
+  g.add(block);
+  const top = new THREE.Mesh(new THREE.BoxGeometry(w * 0.96, 0.08, d * 0.96), mossMat);
+  top.position.y = h / 2 + 0.04;
+  g.add(top);
+  // Espiral grabada en una cara
+  const spiralSize = Math.min(w, h) * 0.55;
+  const sp = new THREE.Mesh(new THREE.PlaneGeometry(spiralSize, spiralSize), spiralMat);
+  sp.position.set(0, 0, d / 2 + 0.01);
+  g.add(sp);
+  const sp2 = new THREE.Mesh(new THREE.PlaneGeometry(spiralSize, spiralSize), spiralMat);
+  sp2.position.set(w / 2 + 0.01, 0, 0);
+  sp2.rotation.y = Math.PI / 2;
+  g.add(sp2);
+  return g;
+}
+const platformLayout = [
+  { x: 9,   z: 1,   w: 3,   h: 1.4, d: 3   },
+  { x: 13,  z: 4,   w: 2.5, h: 2.6, d: 2.5 },
+  { x: 16,  z: -1,  w: 3,   h: 3.6, d: 3   },
+  { x: -10, z: 6,   w: 3,   h: 1.4, d: 3   },
+  { x: -14, z: 2,   w: 2.5, h: 2.6, d: 2.5 },
+  { x: 4,   z: 11,  w: 4,   h: 1.0, d: 2   },
+  { x: -2,  z: -11, w: 3,   h: 2.0, d: 3   },
+  { x: 1,   z: 15,  w: 2.5, h: 3.0, d: 2.5 },
+];
+const platforms = [];
+for (const p of platformLayout) {
+  const h = heightAt(p.x, p.z);
+  if (h < 0) continue;
+  const block = makeStoneBlock(p.w, p.h, p.d);
+  const baseY = h;
+  block.position.set(p.x, baseY + p.h / 2, p.z);
+  block.rotation.y = (Math.random() - 0.5) * 0.3;
+  scene.add(block);
+  platforms.push({
+    minX: p.x - p.w / 2, maxX: p.x + p.w / 2,
+    minZ: p.z - p.d / 2, maxZ: p.z + p.d / 2,
+    topY: baseY + p.h,
+  });
+}
+
+// ─── Setas saltarinas (bouncy mushrooms) ──────────────────────────────────
+function makeMushroom() {
+  const g = new THREE.Group();
+  const stalk = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.32, 0.45, 0.7, 8),
+    new THREE.MeshLambertMaterial({ color: 0xf0ddc0, flatShading: true })
+  );
+  stalk.position.y = 0.35;
+  g.add(stalk);
+  const capGroup = new THREE.Group();
+  capGroup.position.y = 0.75;
+  const cap = new THREE.Mesh(
+    new THREE.SphereGeometry(0.78, 14, 8, 0, Math.PI * 2, 0, Math.PI / 2.1),
+    new THREE.MeshLambertMaterial({ color: 0xd83838, flatShading: true })
+  );
+  capGroup.add(cap);
+  // Borde claro debajo del sombrero
+  const rim = new THREE.Mesh(
+    new THREE.TorusGeometry(0.7, 0.06, 5, 16),
+    new THREE.MeshLambertMaterial({ color: 0xfde4c0, flatShading: true })
+  );
+  rim.rotation.x = Math.PI / 2;
+  rim.position.y = -0.02;
+  capGroup.add(rim);
+  // Puntos blancos
+  for (let s = 0; s < 6; s++) {
+    const a = s * 1.05 + Math.random() * 0.3;
+    const r = 0.4 + Math.random() * 0.15;
+    const spot = new THREE.Mesh(
+      new THREE.SphereGeometry(0.09 + Math.random() * 0.04, 8, 5),
+      new THREE.MeshLambertMaterial({ color: 0xfff8e0, flatShading: true })
+    );
+    spot.position.set(Math.cos(a) * r, 0.32, Math.sin(a) * r);
+    spot.scale.y = 0.55;
+    capGroup.add(spot);
+  }
+  g.add(capGroup);
+  g.userData.cap = capGroup;
+  return g;
+}
+
+const bouncyMushrooms = [];
+for (let attempts = 0; attempts < 50 && bouncyMushrooms.length < 7; attempts++) {
+  const x = (Math.random() - 0.5) * TERRAIN_SIZE * 0.7;
+  const z = (Math.random() - 0.5) * TERRAIN_SIZE * 0.7;
+  const h = heightAt(x, z);
+  if (h < 0.8 || h > 8) continue;
+  if (Math.hypot(x, z) < 6) continue;
+  const m = makeMushroom();
+  const s = 0.9 + Math.random() * 0.4;
+  m.scale.setScalar(s);
+  m.position.set(x, h, z);
+  scene.add(m);
+  bouncyMushrooms.push({
+    x, z, topY: h + 1.08 * s,
+    radius: 0.78 * s,
+    obj: m,
+    bouncePhase: 0,
+  });
+}
+
+function updateMushrooms(dt) {
+  for (const b of bouncyMushrooms) {
+    if (b.bouncePhase > 0) {
+      b.bouncePhase = Math.max(0, b.bouncePhase - dt * 3.5);
+      const sq = 1 - b.bouncePhase * 0.55;
+      b.obj.userData.cap.scale.y = sq;
+      b.obj.userData.cap.scale.x = b.obj.userData.cap.scale.z = 1 + b.bouncePhase * 0.2;
+    } else {
+      b.obj.userData.cap.scale.y = THREE.MathUtils.lerp(b.obj.userData.cap.scale.y, 1, 0.2);
+      b.obj.userData.cap.scale.x = b.obj.userData.cap.scale.z = THREE.MathUtils.lerp(b.obj.userData.cap.scale.x, 1, 0.2);
+    }
+  }
+}
+
+// ─── Gotas coleccionables ──────────────────────────────────────────────────
+const dropCoreMat = new THREE.MeshBasicMaterial({ color: 0xf4c83c });
+const dropGlowMat = new THREE.MeshBasicMaterial({ color: 0xfff4a8, transparent: true, opacity: 0.35 });
+const dropCoreGeo = new THREE.SphereGeometry(0.22, 10, 8);
+const dropGlowGeo = new THREE.SphereGeometry(0.38, 10, 8);
+
+const drops = [];
+function spawnDrop(x, y, z) {
+  const g = new THREE.Group();
+  const core = new THREE.Mesh(dropCoreGeo, dropCoreMat);
+  core.scale.set(1, 1.45, 1);
+  g.add(core);
+  const glow = new THREE.Mesh(dropGlowGeo, dropGlowMat);
+  glow.scale.set(1, 1.45, 1);
+  g.add(glow);
+  g.position.set(x, y, z);
+  g.userData = { baseY: y, phase: Math.random() * Math.PI * 2, collected: false };
+  scene.add(g);
+  drops.push(g);
+}
+// Esparcir por la isla
+for (let attempts = 0; attempts < 80 && drops.length < 28; attempts++) {
+  const x = (Math.random() - 0.5) * TERRAIN_SIZE * 0.75;
+  const z = (Math.random() - 0.5) * TERRAIN_SIZE * 0.75;
+  const h = heightAt(x, z);
+  if (h < 0.5 || h > 13) continue;
+  spawnDrop(x, h + 1.0 + Math.random() * 1.2, z);
+}
+// Una encima de cada plataforma
+for (const p of platforms) {
+  spawnDrop((p.minX + p.maxX) / 2, p.topY + 0.9, (p.minZ + p.maxZ) / 2);
+}
+
+let dropsCollected = 0;
+const dropCountEl = document.getElementById('drop-count');
+
+function updateDrops(dt) {
+  const t = performance.now() * 0.001;
+  const px = player.position.x, py = player.position.y, pz = player.position.z;
+  for (const d of drops) {
+    if (d.userData.collected) continue;
+    d.position.y = d.userData.baseY + Math.sin(t * 2.2 + d.userData.phase) * 0.18;
+    d.rotation.y += dt * 1.6;
+    const dx = d.position.x - px;
+    const dz = d.position.z - pz;
+    const dy = d.position.y - py;
+    if (dx * dx + dz * dz < 0.9 && Math.abs(dy) < 1.2) {
+      d.userData.collected = true;
+      d.visible = false;
+      dropsCollected++;
+      dropCountEl.textContent = dropsCollected;
+      spawnDust(d.position.x, d.position.y, d.position.z, 6, 0.45);
+    }
+  }
+}
+
+function updateFlowers(dt) {
+  const t = performance.now() * 0.001;
+  for (const f of flowers) {
+    f.userData.head.rotation.x = Math.sin(t * 0.8 + f.userData.swayPhase) * 0.06;
+    f.userData.head.rotation.z = Math.cos(t * 0.7 + f.userData.swayPhase) * 0.04;
+  }
+}
+
+// ─── Input ─────────────────────────────────────────────────────────────────
+const keys = {};
+window.addEventListener('keydown', e => { keys[e.code] = true; if (e.code === 'Space') e.preventDefault(); });
+window.addEventListener('keyup', e => { keys[e.code] = false; });
+
+let cameraYaw = 0;
+let cameraPitch = 0.35;
+let cameraDist = 9;
+let isDragging = false;
+let dragX, dragY, dragYaw, dragPitch;
+
+renderer.domElement.addEventListener('mousedown', e => {
+  isDragging = true;
+  dragX = e.clientX; dragY = e.clientY;
+  dragYaw = cameraYaw; dragPitch = cameraPitch;
+});
+window.addEventListener('mouseup', () => isDragging = false);
+window.addEventListener('mousemove', e => {
+  if (!isDragging) return;
+  cameraYaw = dragYaw - (e.clientX - dragX) * 0.006;
+  cameraPitch = Math.max(0.08, Math.min(1.3, dragPitch + (e.clientY - dragY) * 0.006));
+});
+window.addEventListener('wheel', e => {
+  cameraDist = Math.max(4, Math.min(20, cameraDist + e.deltaY * 0.01));
+}, { passive: true });
+
+// ─── Player physics ────────────────────────────────────────────────────────
+const vel = new THREE.Vector3();
+let onGround = false;
+const GRAVITY = -24;
+const JUMP_VEL = 9.5;
+const DOUBLE_JUMP_VEL = 8.5;
+const MOVE_SPEED = 9;
+const AIR_SPEED = 7;
+const PLAYER_FEET_OFFSET = 0.37;
+
+let facing = 0;
+let prevFacing = 0;
+let wasOnGround = true;
+let bankZ = 0;
+let pitchX = 0;
+let squashY = 1;
+let squashXZ = 1;
+let headYaw = 0;
+let headTilt = 0;
+let headTiltTimer = 2;
+let blinkTimer = 2 + Math.random() * 3;
+let blinkPhase = 0;
+let prevSpaceDown = false;
+let canDoubleJump = false;
+let doubleJumpSpin = 0;
+
+// Antenas con física de muelle (en lugar de seno)
+let ant1Ang = 0, ant1Vel = 0;
+let ant2Ang = 0, ant2Vel = 0;
+const ANT_STIFFNESS = 35;
+const ANT_DAMPING = 4;
+let prevPlayerVelX = 0, prevPlayerVelY = 0, prevPlayerVelZ = 0;
+
+// Estado facial (mood)
+let mood = 'neutral'; // 'neutral' | 'surprised' | 'happy' | 'determined'
+let moodHoldTimer = 0;
+
+// Look target (pupilas)
+let lookOffsetX = 0, lookOffsetY = 0;
+let lookTargetX = 0, lookTargetY = 0;
+let saccadeTimer = 0;
+
+// Anticipación de salto
+let preJumpTimer = 0;
+
+// Conteo de gotas (para reaccionar)
+let lastDropCount = 0;
+
+// Spin attack (X)
+let prevXDown = false;
+let spinAttackTimer = 0;
+let spinAttackCooldown = 0;
+let bodyTwirlAngle = 0;
+const SPIN_ATTACK_DURATION = 0.55;
+const SPIN_ATTACK_COOLDOWN = 0.3;
+const SPIN_PULL_RADIUS = 4.5;
+
+function updatePlayer(dt) {
+  const t = performance.now() * 0.001;
+
+  const fwd = new THREE.Vector3(-Math.sin(cameraYaw), 0, -Math.cos(cameraYaw));
+  const rgt = new THREE.Vector3(Math.cos(cameraYaw), 0, -Math.sin(cameraYaw));
+  const dir = new THREE.Vector3();
+  if (keys['KeyW']) dir.add(fwd);
+  if (keys['KeyS']) dir.sub(fwd);
+  if (keys['KeyD']) dir.add(rgt);
+  if (keys['KeyA']) dir.sub(rgt);
+
+  const speed = onGround ? MOVE_SPEED : AIR_SPEED;
+  if (dir.lengthSq() > 0) {
+    dir.normalize();
+    if (onGround) {
+      vel.x = dir.x * speed;
+      vel.z = dir.z * speed;
+    } else {
+      vel.x = THREE.MathUtils.lerp(vel.x, dir.x * speed, 0.05);
+      vel.z = THREE.MathUtils.lerp(vel.z, dir.z * speed, 0.05);
+    }
+    facing = Math.atan2(dir.x, dir.z);
+  } else if (onGround) {
+    vel.x *= 0.82;
+    vel.z *= 0.82;
+  }
+  let yawDiff = facing - player.rotation.y;
+  while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
+  while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
+  player.rotation.y += yawDiff * 0.22;
+
+  vel.y += GRAVITY * dt;
+
+  // Spin attack (X)
+  const xDown = !!keys['KeyX'];
+  const xJustPressed = xDown && !prevXDown;
+  prevXDown = xDown;
+  if (xJustPressed && spinAttackTimer <= 0 && spinAttackCooldown <= 0) {
+    spinAttackTimer = SPIN_ATTACK_DURATION;
+    spinAttackCooldown = SPIN_ATTACK_DURATION + SPIN_ATTACK_COOLDOWN;
+    spawnDust(player.position.x, player.position.y, player.position.z, 10, 0.55);
+    if (!onGround) vel.y = Math.max(vel.y, 1.5);  // pequeño empuje vertical
+  }
+  if (spinAttackCooldown > 0) spinAttackCooldown -= dt;
+
+  // Durante el spin attack: hover suave + atrae gotas + partículas
+  if (spinAttackTimer > 0) {
+    spinAttackTimer -= dt;
+    // Frena la caída
+    if (vel.y < 0) vel.y *= 0.85;
+    vel.y = Math.max(vel.y, -4);
+    // Atrae gotas cercanas
+    for (const d of drops) {
+      if (d.userData.collected) continue;
+      const dx = d.position.x - player.position.x;
+      const dz = d.position.z - player.position.z;
+      const dy = d.userData.baseY - player.position.y;
+      const distSq = dx * dx + dz * dz + dy * dy;
+      if (distSq < SPIN_PULL_RADIUS * SPIN_PULL_RADIUS) {
+        const dist = Math.max(0.5, Math.sqrt(distSq));
+        const pull = 9 * dt / dist;
+        d.position.x -= dx * pull;
+        d.position.z -= dz * pull;
+        d.userData.baseY -= dy * pull;
+      }
+    }
+    // Estela de partículas radial
+    if (Math.random() < 0.55) {
+      const ang = bodyTwirlAngle;
+      const r = 0.65;
+      spawnDust(
+        player.position.x + Math.cos(ang) * r,
+        player.position.y + 0.4 + Math.random() * 0.3,
+        player.position.z + Math.sin(ang) * r,
+        1, 0.4
+      );
+    }
+  }
+
+  // Jump + double jump
+  const spaceDown = !!keys['Space'];
+  const spaceJustPressed = spaceDown && !prevSpaceDown;
+  if (spaceJustPressed && spinAttackTimer <= 0) {
+    if (onGround) {
+      vel.y = JUMP_VEL;
+      onGround = false;
+      canDoubleJump = true;
+      squashY = 1.35; squashXZ = 0.78;
+      spawnDust(player.position.x, player.position.y - PLAYER_FEET_OFFSET, player.position.z, 4, 0.6);
+    } else if (canDoubleJump) {
+      vel.y = DOUBLE_JUMP_VEL;
+      canDoubleJump = false;
+      doubleJumpSpin = 1;
+      squashY = 1.25; squashXZ = 0.85;
+      spawnDust(player.position.x, player.position.y, player.position.z, 8, 0.45);
+    }
+  }
+  prevSpaceDown = spaceDown;
+
+  player.position.x += vel.x * dt;
+  player.position.y += vel.y * dt;
+  player.position.z += vel.z * dt;
+
+  let groundH = heightAt(player.position.x, player.position.z);
+  let landedOnBouncy = null;
+  // Plataformas
+  for (const p of platforms) {
+    if (player.position.x >= p.minX && player.position.x <= p.maxX &&
+        player.position.z >= p.minZ && player.position.z <= p.maxZ) {
+      if (player.position.y + PLAYER_FEET_OFFSET >= p.topY - 0.05) {
+        if (p.topY > groundH) groundH = p.topY;
+      }
+    }
+  }
+  // Setas saltarinas
+  for (const b of bouncyMushrooms) {
+    const dx = player.position.x - b.x;
+    const dz = player.position.z - b.z;
+    if (dx * dx + dz * dz < b.radius * b.radius) {
+      if (player.position.y + PLAYER_FEET_OFFSET >= b.topY - 0.1) {
+        if (b.topY > groundH) {
+          groundH = b.topY;
+          landedOnBouncy = b;
+        }
+      }
+    }
+  }
+  const minY = Math.max(groundH, -0.3) + PLAYER_FEET_OFFSET;
+  const landingSpeed = Math.abs(vel.y);
+  if (player.position.y <= minY) {
+    player.position.y = minY;
+    // Rebote en seta
+    if (!wasOnGround && landedOnBouncy && vel.y < -0.5) {
+      vel.y = 17;
+      onGround = false;
+      canDoubleJump = true;
+      landedOnBouncy.bouncePhase = 1;
+      squashY = 1.45; squashXZ = 0.65;
+      spawnDust(player.position.x, minY, player.position.z, 12, 0.7);
+    } else {
+      if (!wasOnGround && landingSpeed > 1) {
+        squashY = Math.max(0.55, 0.95 - landingSpeed * 0.04);
+        squashXZ = 1 + (1 - squashY) * 0.8;
+        spawnDust(player.position.x, player.position.y - PLAYER_FEET_OFFSET, player.position.z,
+                  Math.min(10, 3 + Math.floor(landingSpeed)),
+                  Math.min(2.2, 0.5 + landingSpeed * 0.15));
+      }
+      if (vel.y < 0) vel.y = 0;
+      onGround = true;
+      canDoubleJump = false;
+    }
+  } else {
+    onGround = false;
+  }
+
+  const horiz = Math.hypot(vel.x, vel.z);
+  if (onGround && horiz > 4 && Math.random() < 0.13) {
+    spawnDust(player.position.x, player.position.y - PLAYER_FEET_OFFSET, player.position.z, 1, 0.35);
+  }
+
+  // Squash & stretch
+  let targetSqY = 1.0, targetSqXZ = 1.0;
+  if (!onGround && vel.y > 2) { targetSqY = 1.12; targetSqXZ = 0.94; }
+  squashY = THREE.MathUtils.lerp(squashY, targetSqY, 0.18);
+  squashXZ = THREE.MathUtils.lerp(squashXZ, targetSqXZ, 0.18);
+
+  // Respiración
+  let breathY = 0, breathXZ = 0;
+  if (onGround && horiz < 0.3) {
+    breathY = Math.sin(t * 2.4) * 0.03;
+    breathXZ = -breathY * 0.5;
+  }
+  bodySquash.scale.set(squashXZ + breathXZ, squashY + breathY, squashXZ + breathXZ);
+
+  // Bank
+  let turnRate = facing - prevFacing;
+  while (turnRate > Math.PI) turnRate -= Math.PI * 2;
+  while (turnRate < -Math.PI) turnRate += Math.PI * 2;
+  const targetBank = THREE.MathUtils.clamp(-turnRate * (onGround ? 6 : 10), -0.35, 0.35);
+  bankZ = THREE.MathUtils.lerp(bankZ, horiz > 0.5 ? targetBank : 0, 0.12);
+  prevFacing = facing;
+
+  // Pitch
+  let targetPitch = 0;
+  if (!onGround && vel.y > 2) targetPitch = 0.06;
+  else if (!onGround && vel.y < -3) targetPitch = -0.05;
+  pitchX = THREE.MathUtils.lerp(pitchX, targetPitch, 0.12);
+
+  bodyRoot.rotation.x = pitchX;
+  bodyRoot.rotation.z = bankZ;
+
+  // Head-look
+  let targetHeadYaw = 0, targetHeadPitch = 0;
+  if (horiz < 0.4 && onGround) {
+    const dx = camera.position.x - player.position.x;
+    const dz = camera.position.z - player.position.z;
+    const dy = camera.position.y - player.position.y;
+    let camAngle = Math.atan2(dx, dz) - player.rotation.y;
+    while (camAngle > Math.PI) camAngle -= Math.PI * 2;
+    while (camAngle < -Math.PI) camAngle += Math.PI * 2;
+    targetHeadYaw = THREE.MathUtils.clamp(camAngle, -0.7, 0.7);
+    targetHeadPitch = THREE.MathUtils.clamp(-Math.atan2(dy, Math.hypot(dx, dz)) * 0.4, -0.3, 0.4);
+  } else if (!onGround && vel.y < -3) {
+    targetHeadPitch = -0.15;
+  }
+  headYaw = THREE.MathUtils.lerp(headYaw, targetHeadYaw, 0.08);
+  headRoot.rotation.y = headYaw;
+
+  headTiltTimer -= dt;
+  if (headTiltTimer <= 0) {
+    headTilt = (Math.random() < 0.6) ? (Math.random() - 0.5) * 0.5 : 0;
+    headTiltTimer = 1.5 + Math.random() * 4;
+  }
+  headRoot.rotation.z = THREE.MathUtils.lerp(headRoot.rotation.z, headTilt, 0.04);
+  headRoot.rotation.x = THREE.MathUtils.lerp(headRoot.rotation.x, targetHeadPitch, 0.08);
+
+  // Parpadeo (iris + pupila)
+  blinkTimer -= dt;
+  if (blinkTimer <= 0 && blinkPhase <= 0) {
+    blinkPhase = 0.13;
+    blinkTimer = 2 + Math.random() * 4;
+  }
+  if (blinkPhase > 0) {
+    blinkPhase -= dt;
+    const p = Math.max(0, blinkPhase / 0.13);
+    const tri = p > 0.5 ? (1 - p) * 2 : p * 2;
+    const open = 1 - tri;
+    eyeWhiteL.scale.y = eyeWhiteR.scale.y = Math.max(0.08, open) * 1.18;
+    irisL.visible = irisR.visible = open > 0.4;
+    pupilL.visible = pupilR.visible = open > 0.4;
+  } else {
+    eyeWhiteL.scale.y = eyeWhiteR.scale.y = 1.18;
+    if (mood !== '_blink') {
+      // visibilidad la gestiona el mood; mantener pupilas/iris visibles por defecto
+      irisL.visible = irisR.visible = true;
+      pupilL.visible = pupilR.visible = true;
+    }
+  }
+
+  // ─── Mood state machine (expresión facial) ──
+  moodHoldTimer = Math.max(0, moodHoldTimer - dt);
+  let nextMood = 'neutral';
+  if (doubleJumpSpin > 0) nextMood = 'happy';
+  else if (!onGround && vel.y > 1.5) nextMood = 'surprised';
+  else if (!onGround && vel.y < -4) nextMood = 'surprised';
+  else if (horiz > 5) nextMood = 'determined';
+  else nextMood = 'happy';
+
+  // Eventos
+  if (dropsCollected > lastDropCount) {
+    nextMood = 'happy';
+    moodHoldTimer = 0.7;
+    // Bounce pequeño de alegría
+    squashY = Math.max(squashY, 1.18);
+    squashXZ = Math.min(squashXZ, 0.92);
+    lastDropCount = dropsCollected;
+  }
+  if (!wasOnGround && onGround && landingSpeed > 5) {
+    nextMood = 'happy';
+    moodHoldTimer = Math.max(moodHoldTimer, 0.3);
+  }
+  if (moodHoldTimer <= 0) mood = nextMood;
+
+  // Aplicar mood a boca + cejas
+  mouthSmile.visible = mouthOpen.visible = mouthGrin.visible = false;
+  let targetBrowY = browLBaseY;
+  let targetBrowZL = 0.35, targetBrowZR = -0.35;
+  if (mood === 'surprised') {
+    mouthOpen.visible = true;
+    targetBrowY = browLBaseY + 0.09;
+    targetBrowZL = 0.05; targetBrowZR = -0.05;
+  } else if (mood === 'happy') {
+    mouthGrin.visible = true;
+    targetBrowY = browLBaseY + 0.04;
+    targetBrowZL = 0.15; targetBrowZR = -0.15;
+  } else if (mood === 'determined') {
+    mouthSmile.visible = true;
+    targetBrowY = browLBaseY - 0.02;
+    targetBrowZL = 0.55; targetBrowZR = -0.55;
+  } else {
+    mouthSmile.visible = true;
+  }
+  browL.position.y = THREE.MathUtils.lerp(browL.position.y, targetBrowY, 0.18);
+  browR.position.y = THREE.MathUtils.lerp(browR.position.y, targetBrowY, 0.18);
+  browL.rotation.z = THREE.MathUtils.lerp(browL.rotation.z, targetBrowZL, 0.18);
+  browR.rotation.z = THREE.MathUtils.lerp(browR.rotation.z, targetBrowZR, 0.18);
+
+  // ─── Look-at (pupilas se mueven dentro del ojo) ──
+  saccadeTimer -= dt;
+  if (saccadeTimer <= 0) {
+    if (horiz > 0.5) {
+      lookTargetX = 0;
+      lookTargetY = 0;
+    } else {
+      const dxc = camera.position.x - player.position.x;
+      const dyc = camera.position.y - player.position.y - 1.2;
+      const dzc = camera.position.z - player.position.z;
+      const camYawRel = Math.atan2(dxc, dzc) - player.rotation.y;
+      lookTargetX = THREE.MathUtils.clamp(Math.sin(camYawRel) * 0.03, -0.03, 0.03);
+      lookTargetY = THREE.MathUtils.clamp(dyc / 8 * 0.025, -0.02, 0.03);
+      // saccadas aleatorias
+      lookTargetX += (Math.random() - 0.5) * 0.018;
+      lookTargetY += (Math.random() - 0.5) * 0.012;
+    }
+    saccadeTimer = 0.6 + Math.random() * 1.5;
+  }
+  lookOffsetX = THREE.MathUtils.lerp(lookOffsetX, lookTargetX, 0.18);
+  lookOffsetY = THREE.MathUtils.lerp(lookOffsetY, lookTargetY, 0.18);
+  pupilL.position.x = pupilLBase.x + lookOffsetX;
+  pupilL.position.y = pupilLBase.y + lookOffsetY;
+  pupilR.position.x = pupilRBase.x + lookOffsetX;
+  pupilR.position.y = pupilRBase.y + lookOffsetY;
+  irisL.position.x = irisLBase.x + lookOffsetX * 0.7;
+  irisL.position.y = irisLBase.y + lookOffsetY * 0.7;
+  irisR.position.x = irisRBase.x + lookOffsetX * 0.7;
+  irisR.position.y = irisRBase.y + lookOffsetY * 0.7;
+
+  // ─── Brazos + piernas ──
+  if (spinAttackTimer > 0) {
+    // Ataque giratorio: spin rápido en Y, brazos rectos como hélice
+    bodyTwirlAngle += dt * 32;
+    bodyRoot.rotation.y = bodyTwirlAngle;
+    bodyRoot.rotation.x = 0;
+    bodyRoot.rotation.z = 0;
+    armPivotL.rotation.x = THREE.MathUtils.lerp(armPivotL.rotation.x, 0, 0.4);
+    armPivotR.rotation.x = THREE.MathUtils.lerp(armPivotR.rotation.x, 0, 0.4);
+    armPivotL.rotation.z = THREE.MathUtils.lerp(armPivotL.rotation.z, 1.55, 0.4);
+    armPivotR.rotation.z = THREE.MathUtils.lerp(armPivotR.rotation.z, -1.55, 0.4);
+    legPivotL.rotation.x = THREE.MathUtils.lerp(legPivotL.rotation.x, 0.15, 0.3);
+    legPivotR.rotation.x = THREE.MathUtils.lerp(legPivotR.rotation.x, 0.15, 0.3);
+    bodySquash.position.y = 0.05;
+  } else if (doubleJumpSpin > 0) {
+    // Doble salto: twirl en eje Y (no backflip), brazos extendidos
+    doubleJumpSpin -= dt * 2.5;
+    bodyTwirlAngle += dt * 20;
+    bodyRoot.rotation.y = bodyTwirlAngle;
+    bodyRoot.rotation.x = 0;
+    armPivotL.rotation.x = THREE.MathUtils.lerp(armPivotL.rotation.x, -0.2, 0.3);
+    armPivotR.rotation.x = THREE.MathUtils.lerp(armPivotR.rotation.x, -0.2, 0.3);
+    armPivotL.rotation.z = THREE.MathUtils.lerp(armPivotL.rotation.z, 1.1, 0.3);
+    armPivotR.rotation.z = THREE.MathUtils.lerp(armPivotR.rotation.z, -1.1, 0.3);
+    legPivotL.rotation.x = THREE.MathUtils.lerp(legPivotL.rotation.x, 0.3, 0.3);
+    legPivotR.rotation.x = THREE.MathUtils.lerp(legPivotR.rotation.x, 0.3, 0.3);
+    bodySquash.position.y = 0;
+  } else if (!onGround) {
+    bodyRoot.rotation.y = THREE.MathUtils.lerp(bodyRoot.rotation.y, 0, 0.2);
+    bodyTwirlAngle = 0;
+    armPivotL.rotation.x = THREE.MathUtils.lerp(armPivotL.rotation.x, -0.3, 0.15);
+    armPivotR.rotation.x = THREE.MathUtils.lerp(armPivotR.rotation.x, -0.3, 0.15);
+    armPivotL.rotation.z = THREE.MathUtils.lerp(armPivotL.rotation.z, 0.25, 0.15);
+    armPivotR.rotation.z = THREE.MathUtils.lerp(armPivotR.rotation.z, -0.25, 0.15);
+    legPivotL.rotation.x = THREE.MathUtils.lerp(legPivotL.rotation.x, 0.15, 0.15);
+    legPivotR.rotation.x = THREE.MathUtils.lerp(legPivotR.rotation.x, 0.15, 0.15);
+    bodySquash.position.y = 0;
+  } else {
+    bodyRoot.rotation.y = THREE.MathUtils.lerp(bodyRoot.rotation.y, 0, 0.25);
+    bodyTwirlAngle = 0;
+    if (horiz > 0.5) {
+      const raw = Math.sin(t * 10);
+      // easing cubico: extremos más marcados, paso por cero más rápido
+      const eased = raw * raw * raw;
+      const legAmp = 0.7;
+      const armAmp = 0.55;
+      legPivotL.rotation.x = eased * legAmp;
+      legPivotR.rotation.x = -eased * legAmp;
+      armPivotL.rotation.x = -eased * armAmp;
+      armPivotR.rotation.x = eased * armAmp;
+      armPivotL.rotation.z = THREE.MathUtils.lerp(armPivotL.rotation.z, 0.08, 0.15);
+      armPivotR.rotation.z = THREE.MathUtils.lerp(armPivotR.rotation.z, -0.08, 0.15);
+      // bob vertical más marcado (con curva cuadrática)
+      const bob = Math.abs(Math.sin(t * 10));
+      bodySquash.position.y = bob * bob * 0.08;
+    } else {
+      armPivotL.rotation.x = THREE.MathUtils.lerp(armPivotL.rotation.x, 0, 0.1);
+      armPivotR.rotation.x = THREE.MathUtils.lerp(armPivotR.rotation.x, 0, 0.1);
+      armPivotL.rotation.z = THREE.MathUtils.lerp(armPivotL.rotation.z, 0.18 + Math.sin(t * 1.7) * 0.05, 0.1);
+      armPivotR.rotation.z = THREE.MathUtils.lerp(armPivotR.rotation.z, -0.18 + Math.sin(t * 1.7 + 1) * 0.05, 0.1);
+      legPivotL.rotation.x *= 0.85;
+      legPivotR.rotation.x *= 0.85;
+      bodySquash.position.y *= 0.85;
+    }
+  }
+
+  // ─── Antenas con física de muelle (reaccionan a la aceleración del cuerpo) ──
+  const dtSafe = Math.max(dt, 0.001);
+  const accelImpulseX = (vel.x - prevPlayerVelX) / dtSafe;
+  const accelImpulseY = (vel.y - prevPlayerVelY) / dtSafe;
+  const accelImpulseZ = (vel.z - prevPlayerVelZ) / dtSafe;
+  prevPlayerVelX = vel.x; prevPlayerVelY = vel.y; prevPlayerVelZ = vel.z;
+  // Impulso angular: aceleración horizontal proyectada al lateral de la cabeza
+  const lateralAccel = -Math.cos(player.rotation.y) * accelImpulseX + Math.sin(player.rotation.y) * accelImpulseZ;
+  const impulse1 = -lateralAccel * 0.004 + accelImpulseY * 0.002;
+  const impulse2 = -lateralAccel * 0.0035 + accelImpulseY * 0.0015;
+  ant1Vel += (-ANT_STIFFNESS * ant1Ang - ANT_DAMPING * ant1Vel) * dt + impulse1;
+  ant1Ang += ant1Vel * dt;
+  ant2Vel += (-ANT_STIFFNESS * 1.2 * ant2Ang - ANT_DAMPING * 1.1 * ant2Vel) * dt + impulse2;
+  ant2Ang += ant2Vel * dt;
+  // Wiggle natural cuando se está moviendo (vibración por las pisadas)
+  if (onGround && horiz > 0.5) {
+    ant1Vel += Math.sin(t * 10) * 0.6 * dt;
+    ant2Vel += Math.sin(t * 10 + 1.2) * 0.5 * dt;
+  }
+  antenna1.rotation.z = ant1Ang;
+  antenna2.rotation.z = ant2Ang;
+
+  // Sombra
+  const sx = player.position.x;
+  const sz = player.position.z;
+  const sgY = Math.max(heightAt(sx, sz), -0.3) + 0.02;
+  shadow.position.set(sx, sgY, sz);
+  const above = Math.max(0, player.position.y - sgY);
+  const sScale = THREE.MathUtils.clamp(1.2 - above * 0.05, 0.35, 1.2);
+  shadow.scale.setScalar(sScale);
+  shadow.material.opacity = sScale * 0.7;
+
+  wasOnGround = onGround;
+}
+
+function updateCamera() {
+  const cp = Math.cos(cameraPitch);
+  const sp = Math.sin(cameraPitch);
+  const cx = player.position.x + Math.sin(cameraYaw) * cameraDist * cp;
+  const cz = player.position.z + Math.cos(cameraYaw) * cameraDist * cp;
+  const cy = player.position.y + cameraDist * sp + 1.5;
+  camera.position.lerp(new THREE.Vector3(cx, cy, cz), 0.18);
+  camera.lookAt(player.position.x, player.position.y + 0.6, player.position.z);
+}
+
+// ─── Resize ────────────────────────────────────────────────────────────────
+function onResize() {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  const [w, h] = rtSize();
+  renderTarget.setSize(w, h);
+}
+window.addEventListener('resize', onResize);
+
+// ─── Loop ──────────────────────────────────────────────────────────────────
+const clock = new THREE.Clock();
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const t = clock.getElapsedTime();
+
+  // water
+  for (let i = 0; i < waterPos.count; i++) {
+    const x = waterPos.getX(i);
+    const z = waterPos.getZ(i);
+    waterPos.setY(i, waterOrigY[i] + Math.sin(x*0.25 + t*1.3)*0.18 + Math.cos(z*0.32 + t*1.1)*0.18);
+  }
+  waterPos.needsUpdate = true;
+  waterGeo.computeVertexNormals();
+
+  // clouds drift
+  cloudGroup.children.forEach(c => {
+    c.position.x += c.userData.driftSpeed * dt;
+    if (c.position.x > 200) c.position.x = -200;
+  });
+
+  // sky follows camera so it never feels close
+  sky.position.copy(camera.position);
+
+  updatePlayer(dt);
+  updateDrops(dt);
+  updateFlowers(dt);
+  updateMushrooms(dt);
+  updateDust(dt);
+  updateCamera();
+
+  renderer.setRenderTarget(renderTarget);
+  renderer.render(scene, camera);
+  renderer.setRenderTarget(null);
+  renderer.render(screenScene, screenCam);
+}
+animate();
+</script>
+</body>
+</html>
